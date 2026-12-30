@@ -1,0 +1,809 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Firewall Card Battle</title>
+  <link rel="stylesheet" href="style.css">
+  <style>
+    /* ขยับ toast ลงมาไม่ให้โดนแถบสถานะ PvP ด้านบนบัง */
+    #fw-effect-toast { top: 42px !important; }
+    /* เผื่อขอบล่างให้แถบมือกับปุ่มกดไม่โดนป้ายมุมจอทับ */
+    #hand, #dock { padding-bottom: 56px; box-sizing: border-box; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <section id="board">
+      <div id="o-bar"></div>
+      <div class="row" id="o-r3"></div>
+      <div class="row" id="o-r2"></div>
+      <div class="row" id="o-r1"></div>
+
+      <div id="mid">
+        <div class="m-side-q">
+          <div>ฮีโร่ <b id="qHero">0/4</b></div>
+          <div>ซัพ <b id="qSup">0/4</b></div>
+        </div>
+        <div class="m-center-t">
+          <div class="m-turn-line" id="mTurnNo">เทิร์น 1</div>
+          <div class="m-clock-line">
+            <span>จบเกม <b id="mMatch">0:00</b></span>
+            <span id="mTurnWrap">เทิร์น <b id="mTurn">0:00</b></span>
+          </div>
+        </div>
+        <div class="m-right-q">
+          <span>คอมโบ</span>
+          <b id="qCombo">0/6</b>
+        </div>
+      </div>
+
+      <div class="row" id="p-r1"></div>
+      <div class="row" id="p-r2"></div>
+      <div class="row" id="p-r3"></div>
+      <div id="p-bar"></div>
+    </section>
+
+    <div id="hand"></div>
+    <div id="dock"></div>
+    <div id="log"></div>
+  </div>
+
+<script src="part1.js"></script>
+<script src="part2.js"></script>
+<script src="part3.js"></script>
+<script src="vfx.js"></script>
+
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
+  import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js";
+  import { getDatabase, ref, set, get, update, push, onValue, onChildAdded, onDisconnect, off } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-database.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyAH-qvdKd-Xh-F8mjYDNChFLhUxB2YouJs",
+    authDomain: "firewall-card-battle.firebaseapp.com",
+    databaseURL: "https://firewall-card-battle-default-rtdb.asia-southeast1.firebasedatabase.app",
+    projectId: "firewall-card-battle",
+    storageBucket: "firewall-card-battle.firebasestorage.app",
+    messagingSenderId: "901957540256",
+    appId: "1:901957540256:web:b614133cf6ffaf89caacc5",
+    measurementId: "G-FMG24NHLZM"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const auth = getAuth(app);
+  const db = getDatabase(app);
+
+  window.FWFirebase = {
+    app, auth, db,
+    signInWithEmailAndPassword,
+    createUserWithEmailAndPassword,
+    ref, set, get, update, push, onValue, onChildAdded, onDisconnect, off
+  };
+
+  const MY_SYNC_SLOTS = [
+    "p-r1-s0", "p-r1-s1",
+    "p-r2-s1", "p-r2-s2", "p-r2-s3", "p-r2-s4",
+    "p-r3-s0", "p-r3-s1", "p-r3-s2", "p-r3-s3"
+  ];
+  const OPP_SYNC_SLOTS = [
+    "o-r1-s0", "o-r1-s1",
+    "o-r2-s0", "o-r2-s1", "o-r2-s2", "o-r2-s3",
+    "o-r3-s1", "o-r3-s2", "o-r3-s3", "o-r3-s4"
+  ];
+
+  const pvp = {
+    roomCode: null,
+    role: null,
+    uid: null,
+    roomRef: null,
+    oppBoardRef: null,
+    turnRef: null,
+    actionRef: null,
+    disconnectHandles: [],
+    observer: null,
+    pushTimer: null,
+    lastHash: "",
+    startedOnce: false,
+    resettingReady: false,
+    turnSeq: 0,
+    lastAppliedTurnSeq: 0,
+    applyingRemoteTurn: false,
+    isOffline: false,
+    lastOppBoardTs: 0,
+    lastOppStats: { lp: 30000, shieldTotal: 0 }
+  };
+  window.FWPvP = pvp;
+
+  function mirrorSlot(slotId) {
+    const m = /^([po])-(r[123])-s(\d+)$/.exec(String(slotId || ""));
+    if (!m) return null;
+    const otherSide = m[1] === "p" ? "o" : "p";
+    const row = m[2];
+    const idx = Number(m[3]);
+    const maxIdx = row === "r1" ? 1 : 4;
+    return `${otherSide}-${row}-s${maxIdx - idx}`;
+  }
+
+  function getMyIdentity() {
+    if (auth.currentUser) {
+      return { uid: auth.currentUser.uid, email: auth.currentUser.email || "" };
+    }
+    let gid = sessionStorage.getItem("fw_guest_uid");
+    if (!gid) {
+      gid = "guest_" + Math.random().toString(36).slice(2, 10);
+      sessionStorage.setItem("fw_guest_uid", gid);
+    }
+    return { uid: gid, email: "Guest" };
+  }
+
+  function getMyDeckCount() {
+    const ss = window.FWStartScreen;
+    if (ss && typeof ss.getActiveDeckCount === "function") {
+      return Number(ss.getActiveDeckCount()) || 0;
+    }
+    const eng = window.FWEngine;
+    return eng && eng.state && eng.state.deck && eng.state.deck.p ? eng.state.deck.p.length : 0;
+  }
+
+  function updatePvpBar(text, color) {
+    let bar = document.getElementById("fw-pvp-bar");
+    if (!bar) {
+      bar = document.createElement("div");
+      bar.id = "fw-pvp-bar";
+      bar.style.cssText = [
+        "position:fixed", "top:6px", "left:50%", "transform:translateX(-50%)",
+        "z-index:99999", "padding:4px 12px", "border-radius:999px",
+        "font-size:11px", "font-weight:700", "color:#fff",
+        "background:rgba(15,23,42,0.94)", "border:1px solid #38bdf8",
+        "box-shadow:0 2px 10px rgba(0,0,0,0.45)", "pointer-events:none",
+        "white-space:nowrap", "max-width:92vw", "overflow:hidden", "text-overflow:ellipsis"
+      ].join(";");
+      document.body.appendChild(bar);
+    }
+    bar.textContent = text;
+    if (color) bar.style.borderColor = color;
+  }
+
+  function removePvpBar() {
+    const bar = document.getElementById("fw-pvp-bar");
+    if (bar) bar.remove();
+  }
+
+  function setOfflineLock(offline) {
+    pvp.isOffline = Boolean(offline);
+    const appEl = document.getElementById("app");
+    if (appEl) {
+      appEl.style.pointerEvents = pvp.isOffline ? "none" : "";
+      appEl.style.opacity = pvp.isOffline ? "0.65" : "";
+    }
+    if (pvp.roomCode && pvp.role) {
+      updatePvpBar(
+        pvp.isOffline
+          ? `⚠️ ห้อง ${pvp.roomCode} • เน็ตหลุด กำลังรอเชื่อมต่อใหม่...`
+          : `⚔️ ห้อง ${pvp.roomCode} • เชื่อมต่อกลับแล้ว กำลังซิงก์...`,
+        pvp.isOffline ? "#ef4444" : "#38bdf8"
+      );
+    }
+  }
+
+  function clearDisconnectHandles() {
+    pvp.disconnectHandles.forEach((h) => {
+      try { if (h && typeof h.cancel === "function") h.cancel(); } catch (e) {}
+    });
+    pvp.disconnectHandles = [];
+  }
+
+  function stopPvpWatch(hideBar = true) {
+    clearDisconnectHandles();
+    if (pvp.roomRef) { off(pvp.roomRef); pvp.roomRef = null; }
+    if (pvp.oppBoardRef) { off(pvp.oppBoardRef); pvp.oppBoardRef = null; }
+    if (pvp.turnRef) { off(pvp.turnRef); pvp.turnRef = null; }
+    if (pvp.actionRef) { off(pvp.actionRef); pvp.actionRef = null; }
+    if (pvp.observer) { pvp.observer.disconnect(); pvp.observer = null; }
+    if (pvp.pushTimer) { clearTimeout(pvp.pushTimer); pvp.pushTimer = null; }
+    pvp.roomCode = null;
+    pvp.role = null;
+    pvp.lastHash = "";
+    pvp.startedOnce = false;
+    pvp.resettingReady = false;
+    pvp.turnSeq = 0;
+    pvp.lastAppliedTurnSeq = 0;
+    pvp.applyingRemoteTurn = false;
+    pvp.isOffline = false;
+    pvp.lastOppBoardTs = 0;
+    pvp.lastOppStats = { lp: 30000, shieldTotal: 0 };
+    const appEl = document.getElementById("app");
+    if (appEl) { appEl.style.pointerEvents = ""; appEl.style.opacity = ""; }
+    if (hideBar) removePvpBar();
+  }
+
+  function serializeCardForNet(card) {
+    if (!card) return null;
+    if (card.faceDown) {
+      return {
+        faceDown: true,
+        category: card.category || "support",
+        _uid: card._uid || ""
+      };
+    }
+    const keys = [
+      "id", "code", "tag", "dis", "name", "nameEn", "category", "rank",
+      "atk", "img", "ef", "efEn", "isNormal", "isInfinite", "hasInfinity",
+      "isCounter", "hasLightning", "hasCounterSymbol", "isMcvsvg", "hasComboPlus", "_uid"
+    ];
+    const out = { faceDown: false };
+    keys.forEach((k) => {
+      if (card[k] !== undefined) out[k] = card[k];
+    });
+    return out;
+  }
+
+  function pushMyBoardNow() {
+    if (!pvp.roomCode || !pvp.role || !pvp.startedOnce || pvp.isOffline) return;
+    const eng = window.FWEngine;
+    if (!eng || !eng.state) return;
+    const st = eng.state;
+
+    const board = {};
+    MY_SYNC_SLOTS.forEach((slotId) => {
+      const c = st.boardCards ? st.boardCards[slotId] : null;
+      if (!c) return;
+      const enemySlot = mirrorSlot(slotId);
+      if (enemySlot) board[enemySlot] = serializeCardForNet(c);
+    });
+
+    const grave = (st.graveyard && Array.isArray(st.graveyard.p))
+      ? st.graveyard.p.map((c) => serializeCardForNet(c)).filter(Boolean)
+      : [];
+
+    const core = {
+      lp: Number((st.lp && st.lp.p) || 0),
+      shield: {
+        val: Number((st.shield && st.shield.p && st.shield.p.val) || 0),
+        max: Number((st.shield && st.shield.p && st.shield.p.max) || 5),
+        reserve: Number((st.shield && st.shield.p && st.shield.p.reserve) || 0)
+      },
+      deckCount: (st.deck && Array.isArray(st.deck.p)) ? st.deck.p.length : 0,
+      handCount: Array.isArray(st.hand) ? st.hand.length : 0,
+      graveyard: grave,
+      board
+    };
+
+    const hash = JSON.stringify(core);
+    if (hash === pvp.lastHash) return;
+    pvp.lastHash = hash;
+
+    set(ref(db, `rooms/${pvp.roomCode}/boards/${pvp.role}`), { ...core, ts: Date.now() }).catch(() => {});
+  }
+
+  function schedulePushBoard() {
+    if (pvp.isOffline) return;
+    if (pvp.pushTimer) clearTimeout(pvp.pushTimer);
+    pvp.pushTimer = setTimeout(pushMyBoardNow, 120);
+  }
+
+  function applyOpponentState(data) {
+    if (!data || !pvp.roomCode || !pvp.startedOnce) return;
+    const ts = Number(data.ts) || 0;
+    if (ts && ts < pvp.lastOppBoardTs) return;
+    if (ts) pvp.lastOppBoardTs = ts;
+
+    const eng = window.FWEngine;
+    if (!eng || !eng.state) return;
+    const st = eng.state;
+
+    const oppDeckCount = Math.max(0, Number(data.deckCount) || 0);
+    const oppHandCount = Math.max(0, Number(data.handCount) || 0);
+
+    st.lp.o = Math.max(0, Number(data.lp) || 0);
+    if (data.shield) {
+      st.shield.o = {
+        val: Math.max(0, Number(data.shield.val) || 0),
+        max: Math.max(1, Number(data.shield.max) || 5),
+        reserve: Math.max(0, Number(data.shield.reserve) || 0)
+      };
+    }
+
+    st.deck.o = oppDeckCount > 0
+      ? Array.from({ length: oppDeckCount }, () => ({ _dummy: true }))
+      : [];
+
+    st.graveyard.o = Array.isArray(data.graveyard)
+      ? data.graveyard.filter(Boolean)
+      : [];
+
+    const incomingBoard = data.board && typeof data.board === "object" ? data.board : {};
+    OPP_SYNC_SLOTS.forEach((oSlot) => {
+      st.boardCards[oSlot] = incomingBoard[oSlot] || null;
+    });
+
+    pvp.lastOppStats = {
+      lp: st.lp.o,
+      shieldTotal: (st.shield.o.val || 0) + (st.shield.o.reserve || 0)
+    };
+
+    updatePvpBar(
+      `⚔️ ห้อง ${pvp.roomCode} • มือศัตรู ${oppHandCount} ใบ • เด็คศัตรู ${oppDeckCount} ใบ`,
+      "#22c55e"
+    );
+
+    eng.render();
+  }
+
+  function sendOpponentAction(action) {
+    if (!pvp.roomCode || !pvp.role || pvp.isOffline) return;
+    const oppRole = pvp.role === "host" ? "guest" : "host";
+    push(ref(db, `rooms/${pvp.roomCode}/actions/${oppRole}`), {
+      ...action,
+      from: pvp.role,
+      ts: Date.now()
+    }).catch(() => {});
+  }
+
+  function startActionWatch() {
+    if (pvp.actionRef) off(pvp.actionRef);
+    const eng = window.FWEngine;
+    if (!eng || !pvp.roomCode || !pvp.role) return;
+
+    pvp.actionRef = ref(db, `rooms/${pvp.roomCode}/actions/${pvp.role}`);
+    onChildAdded(pvp.actionRef, (snap) => {
+      const act = snap.val();
+      set(snap.ref, null).catch(() => {});
+      if (!act || !pvp.startedOnce) return;
+
+      if (act.type === "DESTROY_SLOT" && act.slot) {
+        eng.destroyCardAtSlot(act.slot, act.reason || "REMOTE_BATTLE", true);
+        if (eng.state && eng.state.boardCards) eng.state.boardCards[act.slot] = null;
+      } else if (act.type === "BREAK_SHIELD") {
+        eng.useShield("p", Math.max(1, Number(act.amount) || 1));
+      } else if (act.type === "DAMAGE_LP") {
+        const amt = Math.max(0, Number(act.amount) || 0);
+        if (amt > 0) eng.modifyLp("p", -amt, act.reason || "REMOTE_DAMAGE");
+      }
+      pvp.lastHash = "";
+      schedulePushBoard();
+    });
+  }
+
+  function startTurnWatch() {
+    if (pvp.turnRef) off(pvp.turnRef);
+    const eng = window.FWEngine;
+    if (!eng || !pvp.roomCode || !pvp.role) return;
+
+    pvp.turnRef = ref(db, `rooms/${pvp.roomCode}/turn`);
+    onValue(pvp.turnRef, (snap) => {
+      const t = snap.val();
+      if (!t || !pvp.startedOnce) return;
+      const seq = Number(t.seq) || 0;
+      if (seq > pvp.turnSeq) pvp.turnSeq = seq;
+
+      if (t.owner === pvp.role && seq > pvp.lastAppliedTurnSeq && eng.state.activeSide !== "p") {
+        pvp.lastAppliedTurnSeq = seq;
+        pvp.applyingRemoteTurn = true;
+        try {
+          eng.endTurn("REMOTE_TURN");
+        } finally {
+          pvp.applyingRemoteTurn = false;
+        }
+        schedulePushBoard();
+      }
+    });
+  }
+
+  function startBoardMirror() {
+    if (pvp.observer) pvp.observer.disconnect();
+    const targets = ["p-bar", "p-r1", "p-r2", "p-r3", "hand"]
+      .map((id) => document.getElementById(id))
+      .filter(Boolean);
+
+    pvp.observer = new MutationObserver(() => schedulePushBoard());
+    targets.forEach((el) => {
+      pvp.observer.observe(el, { childList: true, subtree: true, characterData: true });
+    });
+
+    pushMyBoardNow();
+
+    const oppRole = pvp.role === "host" ? "guest" : "host";
+    pvp.oppBoardRef = ref(db, `rooms/${pvp.roomCode}/boards/${oppRole}`);
+    onValue(pvp.oppBoardRef, (snap) => {
+      const data = snap.val();
+      if (data) applyOpponentState(data);
+    });
+  }
+
+  function installEngineHooks() {
+    const eng = window.FWEngine;
+    if (!eng || window._fwPvpHooksInstalled) return;
+    window._fwPvpHooksInstalled = true;
+
+    const prevTurnEnd = window.onFirewallTurnEnded;
+    window.onFirewallTurnEnded = function (info) {
+      if (typeof prevTurnEnd === "function") prevTurnEnd(info);
+      if (!pvp.roomCode || !pvp.startedOnce || pvp.applyingRemoteTurn || pvp.isOffline) return;
+      if (info && info.activeSide === "o") {
+        const oppRole = pvp.role === "host" ? "guest" : "host";
+        pvp.turnSeq += 1;
+        set(ref(db, `rooms/${pvp.roomCode}/turn`), {
+          owner: oppRole,
+          seq: pvp.turnSeq,
+          ts: Date.now()
+        }).catch(() => {});
+        pushMyBoardNow();
+      }
+    };
+
+    const prevBattle = window.onFirewallBattleAttack;
+    window.onFirewallBattleAttack = function (info) {
+      if (!pvp.roomCode || !pvp.startedOnce) {
+        if (typeof prevBattle === "function") return prevBattle(info);
+      }
+      const { attackerSlotId, attackerCard, defenderSlotId, defenderCard } = info || {};
+      if (!attackerCard || !defenderCard) return;
+
+      const a = Number(attackerCard.atk) || 0;
+      const d = Number(defenderCard.atk) || 0;
+      const diff = Math.abs(a - d);
+      const atkEl = document.getElementById(attackerSlotId);
+      const defEl = document.getElementById(defenderSlotId);
+      const sfx = (t) => { if (typeof window.fwPlaySfx === "function") window.fwPlaySfx(t); };
+      const pop = (el, txt, cls) => { if (typeof window.fwSpawnDmgText === "function") window.fwSpawnDmgText(el, txt, cls); };
+
+      if (a > d) {
+        sfx("destroy");
+        eng.destroyCardAtSlot(defenderSlotId, "BATTLE", true);
+        if (eng.state && eng.state.boardCards) eng.state.boardCards[defenderSlotId] = null;
+        if (pvp.roomCode) {
+          sendOpponentAction({ type: "DESTROY_SLOT", slot: mirrorSlot(defenderSlotId), reason: "BATTLE" });
+        }
+        if (diff > 0) {
+          if (eng.useShield("o", 1) > 0) {
+            sfx("shield");
+            pop(defEl, `🛡️ กัน -${diff.toLocaleString()}`, "shield");
+            if (pvp.roomCode) sendOpponentAction({ type: "BREAK_SHIELD", amount: 1 });
+            eng.showToast(`🛡️ ${attackerCard.name} ชนะ! โล่ศัตรูกันดาเมจ ${diff.toLocaleString()} (-1 โล่)`);
+          } else {
+            eng.modifyLp("o", -diff, "BATTLE_DIFF");
+            pop(defEl, `-${diff.toLocaleString()}`, "");
+            if (pvp.roomCode) sendOpponentAction({ type: "DAMAGE_LP", amount: diff, reason: "BATTLE_DIFF" });
+            eng.showToast(`⚔️ ${attackerCard.name} ชนะ! ลด LP ศัตรู -${diff.toLocaleString()}`);
+          }
+        } else {
+          pop(defEl, "DESTROY!", "");
+          eng.showToast(`⚔️ ${attackerCard.name} ชนะ! ทำลายศัตรู`);
+        }
+      } else if (a < d) {
+        sfx("destroy");
+        eng.destroyCardAtSlot(attackerSlotId, "BATTLE", true);
+        if (eng.state && eng.state.boardCards) eng.state.boardCards[attackerSlotId] = null;
+        if (diff > 0) {
+          if (eng.useShield("p", 1) > 0) {
+            sfx("shield");
+            pop(atkEl, `🛡️ กัน -${diff.toLocaleString()}`, "shield");
+            eng.showToast(`🛡️ ${attackerCard.name} แพ้! โล่เรากันดาเมจ ${diff.toLocaleString()} (-1 โล่)`);
+          } else {
+            eng.modifyLp("p", -diff, "BATTLE_DIFF");
+            pop(atkEl, `-${diff.toLocaleString()}`, "");
+            eng.showToast(`💔 ${attackerCard.name} แพ้! เสีย LP -${diff.toLocaleString()}`);
+          }
+        } else {
+          pop(atkEl, "DESTROY!", "");
+          eng.showToast(`💔 ${attackerCard.name} แพ้! ถูกทำลาย`);
+        }
+      } else {
+        sfx("destroy");
+        eng.destroyCardAtSlot(attackerSlotId, "BATTLE", true);
+        eng.destroyCardAtSlot(defenderSlotId, "BATTLE", true);
+        if (eng.state && eng.state.boardCards) {
+          eng.state.boardCards[attackerSlotId] = null;
+          eng.state.boardCards[defenderSlotId] = null;
+        }
+        if (pvp.roomCode) {
+          sendOpponentAction({ type: "DESTROY_SLOT", slot: mirrorSlot(defenderSlotId), reason: "BATTLE" });
+        }
+        pop(defEl, "เสมอ!", "draw");
+        eng.showToast("⚔️ เสมอกัน! ทำลายทั้งคู่ (ไม่เสีย LP)");
+      }
+
+      if (pvp.roomCode) {
+        pvp.lastOppStats = {
+          lp: eng.state.lp.o,
+          shieldTotal: (eng.state.shield.o.val || 0) + (eng.state.shield.o.reserve || 0)
+        };
+        pvp.lastHash = "";
+        schedulePushBoard();
+      }
+    };
+
+    const prevDirect = window.onFirewallDirectLpAttack;
+    window.onFirewallDirectLpAttack = function (info) {
+      if (typeof prevDirect === "function") prevDirect(info);
+      if (!pvp.roomCode || !pvp.startedOnce) return;
+
+      const curLp = Number(eng.state.lp.o) || 0;
+      const curShield = (Number(eng.state.shield.o.val) || 0) + (Number(eng.state.shield.o.reserve) || 0);
+      const shieldDrop = pvp.lastOppStats.shieldTotal - curShield;
+      const lpDrop = pvp.lastOppStats.lp - curLp;
+
+      if (shieldDrop > 0) {
+        sendOpponentAction({ type: "BREAK_SHIELD", amount: shieldDrop });
+      } else if (lpDrop > 0) {
+        sendOpponentAction({ type: "DAMAGE_LP", amount: lpDrop, reason: "DIRECT_ATTACK" });
+      }
+
+      pvp.lastOppStats = { lp: curLp, shieldTotal: curShield };
+      schedulePushBoard();
+    };
+  }
+
+  function startRoomWatch(code, role) {
+    if (pvp.roomRef) { off(pvp.roomRef); pvp.roomRef = null; }
+    pvp.roomCode = code;
+    pvp.role = role;
+
+    const eng = window.FWEngine;
+    const ss = window.FWStartScreen;
+    const oppRole = role === "host" ? "guest" : "host";
+
+    updatePvpBar(`ห้อง ${code} (${role.toUpperCase()}) • รอพร้อมทั้ง 2 ฝั่ง...`, "#facc15");
+
+    pvp.roomRef = ref(db, `rooms/${code}`);
+    onValue(pvp.roomRef, (snap) => {
+      const room = snap.val();
+
+      if (!room || room.status === "closed") {
+        if (!pvp.startedOnce && role === "guest") {
+          eng.showToast("⚠️ เจ้าของห้องปิดห้องแล้ว");
+          stopPvpWatch();
+          if (ss && typeof ss.closeRoomModal === "function") ss.closeRoomModal();
+        }
+        return;
+      }
+
+      if (ss && typeof ss.updateRoomState === "function") {
+        ss.updateRoomState(room);
+      }
+
+      const host = room.host || null;
+      const guest = room.guest || null;
+      const hostOnline = Boolean(host && host.online === true);
+      const guestOnline = Boolean(guest && guest.online === true);
+      const oppOnline = role === "host" ? guestOnline : hostOnline;
+
+      if (pvp.startedOnce) {
+        if (!oppOnline) {
+          updatePvpBar(`ห้อง ${code} • อีกฝั่งหลุดการเชื่อมต่อ`, "#ef4444");
+        }
+        return;
+      }
+
+      const myNode = room[role];
+      if (!oppOnline && myNode && myNode.ready === true && !pvp.resettingReady) {
+        pvp.resettingReady = true;
+        update(ref(db, `rooms/${code}/${role}`), { ready: false })
+          .finally(() => { pvp.resettingReady = false; });
+      }
+
+      const bothReady = hostOnline && guestOnline && host.ready === true && guest.ready === true;
+      if (!bothReady) {
+        updatePvpBar(
+          hostOnline && guestOnline
+            ? `ห้อง ${code} • รอทั้ง 2 ฝั่งกดพร้อม`
+            : `ห้อง ${code} • รอผู้เล่นอีกฝั่งเข้าห้อง...`,
+          "#facc15"
+        );
+        return;
+      }
+
+      pvp.startedOnce = true;
+      if (role === "host") {
+        update(ref(db, `rooms/${code}`), { status: "playing" }).catch(() => {});
+      }
+
+      const oppDeckCount = Number(room[oppRole].deckCount) || 0;
+      installEngineHooks();
+
+      if (ss && typeof ss.enterPvpBoard === "function") {
+        ss.enterPvpBoard({
+          activeSide: role === "host" ? "p" : "o",
+          opponentDeckCount: oppDeckCount,
+          skipAutoDraw: role !== "host"
+        });
+      }
+
+      eng.showToast("⚔️ พร้อมทั้ง 2 ฝั่งแล้ว! เริ่มเกมได้เลย");
+      updatePvpBar(
+        `⚔️ ห้อง ${code} • มือศัตรู 0 ใบ • เด็คศัตรู ${oppDeckCount} ใบ`,
+        "#22c55e"
+      );
+
+      startBoardMirror();
+      startTurnWatch();
+      startActionWatch();
+    });
+  }
+
+  function registerDisconnect(code, role) {
+    clearDisconnectHandles();
+    const dOnline = onDisconnect(ref(db, `rooms/${code}/${role}/online`));
+    const dReady = onDisconnect(ref(db, `rooms/${code}/${role}/ready`));
+    dOnline.set(false);
+    dReady.set(false);
+    pvp.disconnectHandles.push(dOnline, dReady);
+  }
+
+  let reconnectGuardInstalled = false;
+  function installReconnectGuard() {
+    if (reconnectGuardInstalled) return;
+    reconnectGuardInstalled = true;
+
+    window.addEventListener("offline", () => setOfflineLock(true));
+    window.addEventListener("online", async () => {
+      setOfflineLock(false);
+      if (!pvp.roomCode || !pvp.role) return;
+      try {
+        registerDisconnect(pvp.roomCode, pvp.role);
+        await update(ref(db, `rooms/${pvp.roomCode}/${pvp.role}`), {
+          online: true,
+          lastSeen: Date.now()
+        });
+        pvp.lastHash = "";
+        pushMyBoardNow();
+      } catch (e) {}
+    });
+  }
+
+  function attachBridge() {
+    const ss = window.FWStartScreen;
+    const eng = window.FWEngine;
+    if (!ss || !eng) {
+      setTimeout(attachBridge, 150);
+      return;
+    }
+
+    installReconnectGuard();
+
+    ss.onLogin = async function (email, pass) {
+      try {
+        await signInWithEmailAndPassword(auth, email, pass);
+        return true;
+      } catch (err) {
+        if (err && (err.code === "auth/user-not-found" || err.code === "auth/invalid-credential")) {
+          try {
+            await createUserWithEmailAndPassword(auth, email, pass);
+            return true;
+          } catch (err2) {
+            eng.showToast("❌ สมัคร/ล็อกอินไม่ผ่าน: " + (err2.code || err2.message));
+            return false;
+          }
+        }
+        eng.showToast("❌ ล็อกอินไม่ผ่าน: " + (err.code || err.message));
+        return false;
+      }
+    };
+
+    ss.onLogout = async function () {
+      try { await auth.signOut(); } catch (e) {}
+    };
+
+    ss.onCreateRoom = async function (code) {
+      try {
+        stopPvpWatch();
+        const me = getMyIdentity();
+        pvp.uid = me.uid;
+
+        const existingSnap = await get(ref(db, `rooms/${code}`));
+        if (existingSnap.exists()) {
+          const old = existingSnap.val();
+          const active = old && old.status !== "closed" && old.host && old.host.online === true;
+          if (active && old.host.uid !== me.uid) {
+            eng.showToast("⚠️ รหัสห้องนี้มีคนใช้อยู่แล้ว ตั้งรหัสอื่นครับ");
+            return false;
+          }
+        }
+
+        await set(ref(db, `rooms/${code}`), {
+          host: {
+            uid: me.uid,
+            email: me.email,
+            online: true,
+            ready: false,
+            deckCount: getMyDeckCount(),
+            joinedAt: Date.now()
+          },
+          guest: null,
+          status: "waiting",
+          turn: { owner: "host", seq: 0, ts: Date.now() },
+          createdAt: Date.now()
+        });
+
+        registerDisconnect(code, "host");
+        startRoomWatch(code, "host");
+        return true;
+      } catch (err) {
+        eng.showToast("❌ สร้างห้องไม่ผ่าน: " + (err.code || err.message));
+        return false;
+      }
+    };
+
+    ss.onJoinRoom = async function (code) {
+      try {
+        stopPvpWatch();
+        const snap = await get(ref(db, `rooms/${code}`));
+        if (!snap.exists()) {
+          eng.showToast("⚠️ ไม่พบรหัสห้องนี้ในระบบ");
+          return false;
+        }
+        const room = snap.val();
+        if (!room || room.status === "closed" || !(room.host && room.host.online === true)) {
+          eng.showToast("⚠️ ห้องนี้ปิดไปแล้วหรือเจ้าของห้องไม่ออนไลน์");
+          return false;
+        }
+
+        const me = getMyIdentity();
+        pvp.uid = me.uid;
+
+        if (room.guest && room.guest.uid && room.guest.uid !== me.uid && room.guest.online === true) {
+          eng.showToast("⚠️ ห้องนี้เต็มแล้ว (มีผู้เล่นครบ 2 คน)");
+          return false;
+        }
+
+        await update(ref(db, `rooms/${code}`), {
+          guest: {
+            uid: me.uid,
+            email: me.email,
+            online: true,
+            ready: false,
+            deckCount: getMyDeckCount(),
+            joinedAt: Date.now()
+          },
+          "host/ready": false,
+          status: "joined"
+        });
+
+        registerDisconnect(code, "guest");
+        startRoomWatch(code, "guest");
+        return true;
+      } catch (err) {
+        eng.showToast("❌ เข้าห้องไม่ผ่าน: " + (err.code || err.message));
+        return false;
+      }
+    };
+
+    ss.onToggleReady = async function (code, role, nextReady) {
+      try {
+        await update(ref(db, `rooms/${code}/${role}`), {
+          ready: Boolean(nextReady),
+          online: true,
+          deckCount: getMyDeckCount()
+        });
+      } catch (err) {
+        eng.showToast("❌ อัปเดตสถานะพร้อมไม่ผ่าน: " + (err.code || err.message));
+      }
+    };
+
+    ss.onCancelRoom = async function (code, role) {
+      try {
+        clearDisconnectHandles();
+        if (role === "host") {
+          await update(ref(db, `rooms/${code}`), {
+            status: "closed",
+            "host/online": false,
+            "host/ready": false
+          });
+        } else {
+          await update(ref(db, `rooms/${code}`), {
+            guest: null,
+            "host/ready": false,
+            status: "waiting"
+          });
+        }
+      } catch (e) {}
+      stopPvpWatch();
+    };
+  }
+
+  attachBridge();
+</script>
+</body>
+</html>
